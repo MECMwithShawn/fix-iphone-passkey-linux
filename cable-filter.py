@@ -1,166 +1,159 @@
 #!/usr/bin/env python3
-"""
-BLE Advertisement Monitor for iPhone Passkeys
-Registers a hardware-level BLE filter that only allows devices advertising
-the FIDO caBLE service UUID (0xFFF9) to be registered on D-Bus.
-All other BLE noise is silently dropped at the kernel/firmware level.
+"""Register a BlueZ advertisement monitor for the FIDO caBLE UUID (0xFFF9)."""
 
-This leverages the Intel AX211's MSFT HCI extension for zero-overhead filtering.
-"""
-
-import dbus
-import dbus.service
-import dbus.mainloop.glib
-from gi.repository import GLib
+import argparse
+import re
 import signal
 import sys
 
-MONITOR_IFACE = 'org.bluez.AdvertisementMonitor1'
-MONITOR_MGR_IFACE = 'org.bluez.AdvertisementMonitorManager1'
-BLUEZ_BUS = 'org.bluez'
-ADAPTER_PATH = '/org/bluez/hci0'
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
 
-# FIDO caBLE service UUID bytes (0xFFF9 = FD:F9 in BLE advertisement)
-# The advertisement contains the UUID in the "Service Data" AD type (0x16)
-# For 16-bit UUIDs: AD Type 0x16, then UUID in little-endian
-CABLE_SERVICE_DATA_TYPE = 0x16  # Service Data - 16-bit UUID
-CABLE_UUID_BYTES = [0xF9, 0xFF]  # 0xFFF9 in little-endian
+
+BLUEZ_BUS = "org.bluez"
+MONITOR_IFACE = "org.bluez.AdvertisementMonitor1"
+MONITOR_MGR_IFACE = "org.bluez.AdvertisementMonitorManager1"
+OBJECT_MANAGER_IFACE = "org.freedesktop.DBus.ObjectManager"
+PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
+APP_PATH = "/com/passkey"
+MONITOR_PATH = f"{APP_PATH}/monitor0"
+
+
+class InvalidArgs(dbus.exceptions.DBusException):
+    _dbus_error_name = "org.freedesktop.DBus.Error.InvalidArgs"
+
+
+class PropertyReadOnly(dbus.exceptions.DBusException):
+    _dbus_error_name = "org.freedesktop.DBus.Error.PropertyReadOnly"
+
+
+def monitor_properties():
+    pattern = dbus.Struct(
+        (
+            dbus.Byte(0),
+            dbus.Byte(0x16),  # Service Data - 16-bit UUID
+            dbus.Array([dbus.Byte(0xF9), dbus.Byte(0xFF)], signature="y"),
+        ),
+        signature="yyay",
+    )
+    return {
+        "Type": dbus.String("or_patterns"),
+        "Patterns": dbus.Array([pattern], signature="(yyay)"),
+    }
 
 
 class AdvMonitor(dbus.service.Object):
-    """D-Bus object implementing the AdvertisementMonitor1 interface."""
-    
-    def __init__(self, bus, path):
-        super().__init__(bus, path)
-        self._released = False
-    
-    @dbus.service.method(MONITOR_IFACE, in_signature='', out_signature='')
+    """D-Bus object implementing BlueZ AdvertisementMonitor1."""
+
+    @dbus.service.method(MONITOR_IFACE, in_signature="", out_signature="")
     def Release(self):
         print("[Monitor] Released by BlueZ")
-        self._released = True
 
-    @dbus.service.method(MONITOR_IFACE, in_signature='o', out_signature='')
+    @dbus.service.method(MONITOR_IFACE, in_signature="", out_signature="")
+    def Activate(self):
+        print("[Monitor] Advertisement monitor active")
+
+    @dbus.service.method(MONITOR_IFACE, in_signature="o", out_signature="")
     def DeviceFound(self, device):
         print(f"[Monitor] caBLE device found: {device}")
 
-    @dbus.service.method(MONITOR_IFACE, in_signature='o', out_signature='')
+    @dbus.service.method(MONITOR_IFACE, in_signature="o", out_signature="")
     def DeviceLost(self, device):
         print(f"[Monitor] caBLE device lost: {device}")
 
-    @dbus.service.method(dbus.PROPERTIES_IFACE,
-                         in_signature='ss', out_signature='v')
+    @dbus.service.method(PROPERTIES_IFACE, in_signature="ss", out_signature="v")
     def Get(self, interface, prop):
-        if interface != MONITOR_IFACE:
-            raise dbus.exceptions.DBusException('Unknown interface')
-        
-        if prop == 'Type':
-            return dbus.String('or_patterns')
-        elif prop == 'Patterns':
-            # Pattern: match Service Data AD type containing FIDO UUID 0xFFF9
-            # Each pattern is a struct: (start_pos, ad_type, content)
-            # start_pos: byte offset within the AD data (0 = first byte after type+length)
-            # ad_type: AD Type to match (0x16 = Service Data 16-bit UUID)
-            # content: bytes to match at start_pos
-            pattern = dbus.Struct(
-                (
-                    dbus.Byte(0),        # start position
-                    dbus.Byte(0x16),     # AD Type: Service Data - 16-bit UUID
-                    dbus.Array([dbus.Byte(0xF9), dbus.Byte(0xFF)], signature='y')  # 0xFFF9 LE
-                ),
-                signature='yyay'
-            )
-            return dbus.Array([pattern], signature='(yyay)')
-        elif prop == 'RSSILowThreshold':
-            return dbus.Int16(-127)  # Accept any signal strength
-        elif prop == 'RSSIHighThreshold':
-            return dbus.Int16(0)
-        elif prop == 'RSSILowTimeout':
-            return dbus.UInt16(0)
-        elif prop == 'RSSIHighTimeout':
-            return dbus.UInt16(0)
-        
-        raise dbus.exceptions.DBusException('Unknown property')
+        if interface != MONITOR_IFACE or prop not in monitor_properties():
+            raise InvalidArgs("Unknown property")
+        return monitor_properties()[prop]
 
-    @dbus.service.method(dbus.PROPERTIES_IFACE,
-                         in_signature='s', out_signature='a{sv}')
+    @dbus.service.method(PROPERTIES_IFACE, in_signature="s", out_signature="a{sv}")
     def GetAll(self, interface):
         if interface != MONITOR_IFACE:
-            return {}
-        return {
-            'Type': self.Get(interface, 'Type'),
-            'Patterns': self.Get(interface, 'Patterns'),
-        }
+            raise InvalidArgs("Unknown interface")
+        return monitor_properties()
+
+    @dbus.service.method(PROPERTIES_IFACE, in_signature="ssv", out_signature="")
+    def Set(self, interface, prop, value):
+        raise PropertyReadOnly("Properties are read-only")
+
+
+class MonitorApplication(dbus.service.Object):
+    """ObjectManager root required by RegisterMonitor."""
+
+    @dbus.service.method(OBJECT_MANAGER_IFACE, out_signature="a{oa{sa{sv}}}")
+    def GetManagedObjects(self):
+        return {dbus.ObjectPath(MONITOR_PATH): {MONITOR_IFACE: monitor_properties()}}
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "adapter",
+        nargs="?",
+        default="hci0",
+        help="BlueZ adapter name (default: hci0)",
+    )
+    args = parser.parse_args()
+    if not re.fullmatch(r"hci[0-9]+", args.adapter):
+        parser.error("adapter must look like hci0 or hci1")
+    return args
 
 
 def main():
+    args = parse_args()
+    adapter_path = f"/org/bluez/{args.adapter}"
+
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
-    
-    monitor_path = '/com/passkey/monitor0'
-    monitor = AdvMonitor(bus, monitor_path)
-    
-    # Register the monitor with BlueZ
-    mgr = dbus.Interface(
-        bus.get_object(BLUEZ_BUS, ADAPTER_PATH),
-        MONITOR_MGR_IFACE
-    )
-    
-    # Create an application path and register
-    app_path = '/com/passkey'
-    
-    print("[Monitor] Registering caBLE advertisement filter (UUID 0xFFF9)...")
-    print("[Monitor] Only iPhone passkey advertisements will reach D-Bus")
-    
+    manager_object = bus.get_object(BLUEZ_BUS, adapter_path)
+    manager = dbus.Interface(manager_object, MONITOR_MGR_IFACE)
+    manager_properties = dbus.Interface(manager_object, PROPERTIES_IFACE)
+
     try:
-        mgr.RegisterMonitor(dbus.ObjectPath(monitor_path))
-        print("[Monitor] ✅ Hardware-level filter ACTIVE")
-    except dbus.exceptions.DBusException as e:
-        print(f"[Monitor] Registration failed: {e}")
-        print("[Monitor] Trying alternative registration...")
-        # Some BlueZ versions need RegisterMonitorApplication instead
-        try:
-            # Create a minimal application manager
-            class MonitorApp(dbus.service.Object):
-                @dbus.service.method('org.freedesktop.DBus.ObjectManager',
-                                     out_signature='a{oa{sa{sv}}}')
-                def GetManagedObjects(self_inner):
-                    return {
-                        monitor_path: {
-                            MONITOR_IFACE: {
-                                'Type': dbus.String('or_patterns'),
-                                'Patterns': monitor.Get(MONITOR_IFACE, 'Patterns'),
-                            }
-                        }
-                    }
-            
-            app = MonitorApp(bus, app_path)
-            mgr_alt = dbus.Interface(
-                bus.get_object(BLUEZ_BUS, ADAPTER_PATH),
-                MONITOR_MGR_IFACE
-            )
-            # Try the Application-based registration
-            if hasattr(mgr_alt, 'RegisterMonitorApplication'):
-                mgr_alt.RegisterMonitorApplication(dbus.ObjectPath(app_path))
-            else:
-                mgr_alt.RegisterMonitor(dbus.ObjectPath(app_path))
-            print("[Monitor] ✅ Hardware-level filter ACTIVE (via application)")
-        except dbus.exceptions.DBusException as e2:
-            print(f"[Monitor] Alternative registration also failed: {e2}")
-            sys.exit(1)
-    
-    # Run the main loop to keep the filter active
+        supported = manager_properties.Get(MONITOR_MGR_IFACE, "SupportedMonitorTypes")
+    except dbus.exceptions.DBusException as error:
+        print(f"[Monitor] Adapter does not expose advertisement monitoring: {error}", file=sys.stderr)
+        return 1
+
+    if "or_patterns" not in supported:
+        print("[Monitor] BlueZ does not support or_patterns monitors", file=sys.stderr)
+        return 1
+
+    # Keep references alive for the lifetime of the registration.
+    application = MonitorApplication(bus, APP_PATH)
+    monitor = AdvMonitor(bus, MONITOR_PATH)
     loop = GLib.MainLoop()
-    
-    def sigterm_handler(sig, frame):
-        print("\n[Monitor] Shutting down...")
+    registered = False
+
+    def stop(_signal, _frame):
         loop.quit()
-    
-    signal.signal(signal.SIGTERM, sigterm_handler)
-    signal.signal(signal.SIGINT, sigterm_handler)
-    
-    print("[Monitor] Running... (Ctrl+C to stop)")
-    loop.run()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    try:
+        print(f"[Monitor] Registering caBLE filter on {adapter_path}")
+        manager.RegisterMonitor(dbus.ObjectPath(APP_PATH))
+        registered = True
+        print("[Monitor] Running (Ctrl+C to stop)")
+        loop.run()
+    except dbus.exceptions.DBusException as error:
+        print(f"[Monitor] Registration failed: {error}", file=sys.stderr)
+        return 1
+    finally:
+        if registered:
+            try:
+                manager.UnregisterMonitor(dbus.ObjectPath(APP_PATH))
+            except dbus.exceptions.DBusException as error:
+                print(f"[Monitor] Unregister warning: {error}", file=sys.stderr)
+        # Explicitly retain these objects through unregistration.
+        _ = (application, monitor)
+
+    return 0
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    raise SystemExit(main())

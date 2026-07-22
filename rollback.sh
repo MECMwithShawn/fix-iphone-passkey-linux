@@ -3,7 +3,7 @@
 # Rollback: Restore stock BlueZ and revert all passkey fix changes
 # Usage: sudo ./rollback.sh
 # =============================================================================
-set -e
+set -Eeuo pipefail
 
 MAIN_CONF="/etc/bluetooth/main.conf"
 BACKUP_SUFFIX=".bak.pre-passkey-fix"
@@ -28,11 +28,8 @@ echo ""
 systemctl stop bluetooth 2>/dev/null || true
 systemctl stop ble-device-cleaner.service 2>/dev/null || true
 systemctl stop bluetooth-privacy.service 2>/dev/null || true
-
-# Kill background processes
-pkill -f "dbus-monitor.*org.bluez" 2>/dev/null || true
-pkill -f fast-cleaner 2>/dev/null || true
-pkill -f ble-scan-keepalive 2>/dev/null || true
+systemctl stop passkey-ready.service 2>/dev/null || true
+systemctl stop disable-msft-scanning.service 2>/dev/null || true
 
 # Restore stock BlueZ
 echo "Reinstalling stock BlueZ..."
@@ -55,8 +52,12 @@ rmdir /etc/systemd/system/bluetooth.service.d 2>/dev/null || true
 # Remove services
 systemctl disable bluetooth-privacy.service 2>/dev/null || true
 systemctl disable ble-device-cleaner.service 2>/dev/null || true
+systemctl disable passkey-ready.service 2>/dev/null || true
+systemctl disable disable-msft-scanning.service 2>/dev/null || true
 rm -f /etc/systemd/system/bluetooth-privacy.service
 rm -f /etc/systemd/system/ble-device-cleaner.service
+rm -f /etc/systemd/system/passkey-ready.service
+rm -f /etc/systemd/system/disable-msft-scanning.service
 rm -f /usr/local/bin/ble-device-cleaner.sh
 
 # Reload and restart
@@ -65,7 +66,7 @@ systemctl start bluetooth
 sleep 2
 
 # Disable privacy
-btmgmt privacy off 2>/dev/null || true
+timeout 5 btmgmt privacy off 2>/dev/null || true
 
 NEW_VERSION=$(bluetoothd --version 2>/dev/null || echo "unknown")
 echo ""

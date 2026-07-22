@@ -6,6 +6,12 @@
 # stays registered long enough for Chrome to complete the handshake.
 # =============================================================================
 
+if [ "${ALLOW_DESTRUCTIVE_BLE_CLEANUP:-0}" != "1" ]; then
+    echo "Refusing experimental cleanup: private BLE addresses do not reliably preserve vendor OUIs." >&2
+    echo "Set ALLOW_DESTRUCTIVE_BLE_CLEANUP=1 only in a controlled test." >&2
+    exit 2
+fi
+
 # Apple OUI prefixes (first 3 bytes of MAC address)
 # Apple uses dozens of OUIs — these are the most common for iPhones
 # Also keep any device whose Name contains "iPhone" or "Apple"

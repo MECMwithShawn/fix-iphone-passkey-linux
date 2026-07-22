@@ -1,39 +1,50 @@
-#!/bin/bash
-# =============================================================================
-# Fast BLE Device Cleaner
-# Runs every 2 seconds and removes ALL non-paired devices via D-Bus.
-#
-# WHY: Intel AX211's MSFT HCI extensions cause continuous firmware-level
-# BLE scanning, discovering 100-150+ devices. Each is registered as a D-Bus
-# object. BlueZ's TemporaryTimeout can't evict them because the continuous
-# scanning keeps refreshing each device's timer. Without this cleaner,
-# D-Bus slots exhaust and Chrome can't register the iPhone's caBLE device.
-#
-# This is a systemd service — see ble-device-cleaner.service
-# =============================================================================
+#!/usr/bin/env bash
+# Reduce excessive temporary BlueZ objects without disrupting active, paired,
+# or trusted devices. Cleanup only begins above the high-water mark and stops
+# at the target count.
 
-echo "[BLE Cleaner] Starting — clearing non-paired devices every 2s"
+set -u
+
+HIGH_WATER_MARK="${BLE_CLEANER_HIGH_WATER_MARK:-100}"
+TARGET_COUNT="${BLE_CLEANER_TARGET_COUNT:-60}"
+INTERVAL_SECONDS="${BLE_CLEANER_INTERVAL_SECONDS:-10}"
+
+for value in "${HIGH_WATER_MARK}" "${TARGET_COUNT}" "${INTERVAL_SECONDS}"; do
+    [[ "${value}" =~ ^[0-9]+$ ]] || {
+        echo "[BLE Cleaner] thresholds and interval must be non-negative integers" >&2
+        exit 2
+    }
+done
+
+if (( TARGET_COUNT >= HIGH_WATER_MARK )); then
+    echo "[BLE Cleaner] target count must be lower than the high-water mark" >&2
+    exit 2
+fi
+
+echo "[BLE Cleaner] Starting (clean above ${HIGH_WATER_MARK}, stop at ${TARGET_COUNT})"
 
 while true; do
-    # Get all device paths from BlueZ D-Bus tree
-    DEVICES=$(busctl tree org.bluez 2>/dev/null | grep "/org/bluez/hci0/dev_" | tr -d '[:space:]│├└─')
+    mapfile -t macs < <(bluetoothctl devices 2>/dev/null | awk '$1 == "Device" { print $2 }')
+    count=${#macs[@]}
 
-    for DEV_PATH in $DEVICES; do
-        [ -z "$DEV_PATH" ] && continue
+    if (( count > HIGH_WATER_MARK )); then
+        removed=0
+        for mac in "${macs[@]}"; do
+            (( count - removed <= TARGET_COUNT )) && break
 
-        # Check if paired
-        PAIRED=$(dbus-send --system --print-reply --dest=org.bluez "$DEV_PATH" \
-            org.freedesktop.DBus.Properties.Get \
-            string:"org.bluez.Device1" string:"Paired" 2>/dev/null \
-            | grep -o "true")
+            info=$(timeout 3 bluetoothctl info "${mac}" 2>/dev/null || true)
+            if [[ "${info}" == *"Paired: yes"* ]] ||
+               [[ "${info}" == *"Connected: yes"* ]] ||
+               [[ "${info}" == *"Trusted: yes"* ]]; then
+                continue
+            fi
 
-        # Remove if not paired
-        if [ -z "$PAIRED" ]; then
-            dbus-send --system --print-reply --dest=org.bluez /org/bluez/hci0 \
-                org.bluez.Adapter1.RemoveDevice \
-                objpath:"$DEV_PATH" >/dev/null 2>&1
-        fi
-    done
+            if timeout 3 bluetoothctl remove "${mac}" >/dev/null 2>&1; then
+                ((removed += 1))
+            fi
+        done
+        echo "[BLE Cleaner] Removed ${removed} temporary device(s); started with ${count}"
+    fi
 
-    sleep 2
+    sleep "${INTERVAL_SECONDS}"
 done

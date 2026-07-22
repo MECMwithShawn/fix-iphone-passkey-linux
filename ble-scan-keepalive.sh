@@ -7,6 +7,12 @@
 # it cleans non-paired devices to prevent D-Bus slot exhaustion.
 # =============================================================================
 
+if [ "${ALLOW_DESTRUCTIVE_BLE_CLEANUP:-0}" != "1" ]; then
+    echo "Refusing experimental cleanup: it removes every unpaired BLE device." >&2
+    echo "Set ALLOW_DESTRUCTIVE_BLE_CLEANUP=1 only in a controlled test." >&2
+    exit 2
+fi
+
 echo "[BLE Keepalive] Starting — pulse scan mode"
 
 while true; do
