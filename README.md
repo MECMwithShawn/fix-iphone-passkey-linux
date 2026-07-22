@@ -1,157 +1,108 @@
-# Fix iPhone Passkey (caBLE) on Linux
+# iPhone Passkey (caBLE) Troubleshooting for Linux
 
-**Reliable iPhone passkey (WebAuthn/FIDO2 caBLE) connections on Ubuntu 24.04+ with Intel AX211 Bluetooth. Works with all Chromium-based browsers (Chrome, Brave, Edge, etc.).**
+This project contains an experimental workaround for iPhone cross-device
+passkey failures seen with Chromium, BlueZ, and some Intel Bluetooth adapters.
+It is aimed at Ubuntu 24.04-class systems. It is not a universal WebAuthn fix,
+and the exact failure mode should be confirmed on other distributions or
+adapters before installation.
 
-## The Problem
+## Important safety notes
 
-iPhone passkeys via Chromium-based browsers (Chrome, Brave, Edge, etc.) on Linux are extremely unreliable. The connection stalls at "Connecting..." and never completes. This affects any site using WebAuthn with cross-device authentication (AWS, iCloud, Microsoft, etc.).
+- `fix.sh` runs as root, builds BlueZ 5.77, and installs it over the
+  distribution copy. Read the script and keep a system backup first.
+- The installer will not downgrade a BlueZ version newer than 5.77 unless
+  `ALLOW_BLUEZ_DOWNGRADE=1` is explicitly set.
+- Bluetooth discoverability is limited to 180 seconds. The project no longer
+  enables permanent discoverability or launches unmanaged `dbus-monitor`
+  processes.
+- The optional device cleaner acts only above 100 known devices, stops at 60,
+  and preserves paired, trusted, and connected devices.
 
-## Root Cause
+## What the installer changes
 
-It's a **3-layer cascade** — not a single bug:
+1. Backs up `/etc/bluetooth/main.conf`.
+2. Downloads BlueZ 5.77 from kernel.org and verifies its pinned SHA-256 digest.
+3. Applies `patches/bluez-5.77-discovery-filter.patch` and builds BlueZ, unless
+   a newer version is already installed.
+4. Updates only the owned BlueZ settings (`Experimental`,
+   `KernelExperimental`, `FastConnectable`, and GATT `Cache`) while preserving
+   unrelated configuration.
+5. Installs the privacy, bounded passkey-ready, and high-water cleaner services.
 
-| Layer | Issue | Impact |
-|-------|-------|--------|
-| **BlueZ** | Discovery filter cache not cleared on `StopDiscovery` | Subsequent scans are silently skipped |
-| **Intel AX211** | MSFT firmware passive scanning floods 100-150+ BLE devices | D-Bus slots exhaust → browser can't register iPhone |
-| **Config** | Missing `Experimental=true`, `Cache=no` in BlueZ config | Chromium's caBLE code silently fails |
+The BlueZ patch clears `current_discovery_filter` when discovery stops. This
+addresses the stale-filter behavior this project was designed around. A large
+number of temporary BLE objects is treated as a separate pressure symptom, not
+as proof of a fixed D-Bus slot limit.
 
-## Quick Start
+## Install
 
-### Option 1: Full Fix (Recommended)
+Requirements:
+
+- Ubuntu 24.04 or a compatible Debian/systemd-based distribution
+- BlueZ and an available Bluetooth adapter
+- A Chromium-based browser and an iPhone configured with passkeys
 
 ```bash
-# Patches BlueZ, configures adapter, installs runtime services (~3 min)
 sudo ./fix.sh
-
-# After reboot, or to manually reset:
-sudo ./passkey-reset.sh
 ```
 
-### Option 2: Disable Intel MSFT Scanning (Kernel-Level)
+The build takes several minutes. If it fails, the installer prints the private
+temporary directory containing the build logs.
 
-```bash
-# Disables firmware-level passive scanning via HCI command
-# No BlueZ recompilation needed — installs a lightweight systemd service
-sudo ./disable-msft-scanning.sh
+## Use and recovery
 
-# If your browser gets stuck at "Connecting...", run a quick reset:
-sudo ./passkey-reset.sh
-```
-
-This targets the root cause directly: the Intel AX211's MSFT vendor extensions flood D-Bus with 100-150+ phantom BLE devices. Disabling MSFT scanning eliminates the flooding without needing the cleaner daemon.
-
-> **Note:** Even after disabling MSFT scanning, your browser may occasionally stall on "Connecting…". Run `sudo ./passkey-reset.sh` to recover.
-
-## What It Does
-
-**Option 1** (full fix):
-1. **Upgrades BlueZ** 5.72 → 5.77 with a discovery filter patch
-2. **Configures BlueZ** for caBLE (`Experimental`, `FastConnectable`, GATT cache off)
-3. **Enables BLE Privacy** (LE Privacy/RPA via systemd service)
-4. **Installs runtime services:**
-   - `ble-device-cleaner.service` — prevents D-Bus slot exhaustion
-   - `bluetooth-privacy.service` — ensures privacy flag survives reboots
-   - `passkey-ready.service` — keeps adapter discoverable/pairable and starts a BlueZ D-Bus monitor
-
-**Option 2** (kernel-level):
-1. **Sends HCI vendor command** to clear the MSFT opcode (`0xFC1E`) after adapter init
-2. **Stops firmware-level passive scanning** — no more device flooding
-3. **No BlueZ recompilation** — works with stock BlueZ
-
-## Usage
-
-After installation:
-
-1. Open your Chromium-based browser (Chrome, Brave, Edge, etc.)
-2. Visit `chrome://bluetooth-internals` briefly (initializes the browser's BLE proxy)
-3. Close that tab
-4. Navigate to any passkey-enabled site and use "iPhone" as your authenticator
-
-### Manual Reset
-
-If passkey stops working (e.g., after sleep/resume):
+Try the cross-device passkey flow normally. If Bluetooth is stuck after a
+suspend/resume cycle or failed attempt, run:
 
 ```bash
 sudo ./passkey-reset.sh
 ```
 
-### Troubleshooting: Stuck on "Connecting..."
+The reset power-cycles the adapter, reapplies privacy, and opens a three-minute
+discoverability window. Every potentially blocking `btmgmt` operation has a
+timeout.
 
-1. Kill any stuck `btmgmt` or reset scripts (a hung `btmgmt info` can leave a root process running):
+Check the installed services with:
+
 ```bash
-sudo pkill btmgmt || true
-sudo pkill -f passkey-reset.sh || true
+systemctl is-active bluetooth-privacy.service \
+  ble-device-cleaner.service passkey-ready.service
 ```
 
-2. Ensure privacy is actually enabled (needed for reliable caBLE discovery):
+For a reproducible diagnostic capture:
+
 ```bash
-sudo systemctl enable --now bluetooth-privacy.service
+sudo ./trace-cable.sh hci0
 ```
 
-3. If you ran the full fix, ensure the runtime services are present and active:
+The trace is written below `/tmp/cable-trace-<timestamp>/` and can contain
+Bluetooth addresses and device metadata. Review it before sharing.
+
+## Advertisement monitor utility
+
+`cable-filter.py` is an optional diagnostic monitor for FIDO caBLE service data
+(UUID `0xFFF9`). It now implements BlueZ's required ObjectManager application
+hierarchy and unregisters cleanly. It does not globally suppress unrelated
+advertisements. It requires the Python `dbus` and PyGObject packages:
+
 ```bash
-systemctl is-active bluetooth-privacy.service ble-device-cleaner.service passkey-ready.service
+sudo python3 ./cable-filter.py hci0
 ```
 
-4. Browser workaround: open `chrome://bluetooth-internals` (works in any Chromium-based browser) for 1-2 seconds, close the tab, then retry the passkey flow.
-
-## Requirements
-
-- Ubuntu 24.04+ (or any systemd-based Linux with BlueZ)
-- Intel AX211 Bluetooth adapter (or similar with MSFT HCI extensions)
-- Chromium-based browser — Chrome, Brave, Edge, etc. (Flatpak or native)
-- iPhone with passkeys configured
-
-## File Overview
+## Files
 
 | File | Purpose |
-|------|---------|
-| `fix.sh` | Main installer — builds BlueZ 5.77, applies patch, configures everything |
-| `passkey-reset.sh` | Quick reset script for when passkey stops working |
-| `fast-cleaner.sh` | D-Bus device cleaner daemon (prevents slot exhaustion) |
-| `ble-scan-keepalive.sh` | Scan pulse daemon (ensures discovery stays active) |
-| `patches/bluez-5.77-discovery-filter.patch` | BlueZ source patch |
-| `rollback.sh` | Reverts everything to stock BlueZ |
-| `systemd/bluetooth-privacy.service` | Auto-enables BLE privacy on boot |
-| `systemd/ble-device-cleaner.service` | Auto-starts device cleaner on boot |
-| `systemd/passkey-ready.service` | Auto-sets discoverable/pairable on boot |
-| `systemd/bluetooth-override.conf` | Systemd drop-in for `--experimental` flag |
+|---|---|
+| `fix.sh` | Verified BlueZ build, scoped configuration update, and service install |
+| `passkey-reset.sh` | Bounded adapter recovery |
+| `fast-cleaner.sh` | High-water cleanup of temporary BlueZ devices |
+| `cable-filter.py` | Optional caBLE advertisement monitor |
+| `trace-cable.sh` | Bluetooth, D-Bus, and HCI diagnostic capture |
+| `rollback.sh` | Reinstall distribution BlueZ and remove project services |
+| `patches/bluez-5.77-discovery-filter.patch` | Patch applied to BlueZ 5.77 |
 
-## Auto-Start on Boot
-
-After running `fix.sh`, three systemd services are installed and enabled:
-
-```
-bluetooth.service
-  └── bluetooth-privacy.service     (power cycle + privacy + bondable)
-       └── ble-device-cleaner.service  (removes non-paired BLE devices)
-       └── passkey-ready.service       (discoverable + pairable + dbus-monitor)
-```
-
-Everything starts automatically — no manual scripts needed. The only manual step is visiting `chrome://bluetooth-internals` once per browser session.
-
-## How It Works
-
-### The Discovery Filter Bug
-
-In BlueZ's `adapter.c`, the function `update_discovery_filter()` skips restarting the scan if:
-1. `adapter->discovering` is already `true` (set by Intel's firmware scanning), AND
-2. The discovery filter matches the cached `current_discovery_filter`
-
-But `stop_discovery_complete()` never clears that cache. So after the first successful passkey, subsequent attempts are silently skipped.
-
-**Fix:** Two lines added to `stop_discovery_complete()`:
-```c
-g_free(adapter->current_discovery_filter);
-adapter->current_discovery_filter = NULL;
-```
-
-### D-Bus Slot Exhaustion
-
-The Intel AX211's MSFT HCI extensions cause continuous firmware-level BLE scanning, discovering 100-150+ devices in a typical environment. Each device is registered as a D-Bus object. BlueZ's `TemporaryTimeout` can't evict them because the continuous scanning keeps refreshing each device's timer.
-
-**Fix:** `fast-cleaner.sh` runs every 2 seconds and forcibly removes non-paired devices via `RemoveDevice`, keeping D-Bus slot usage manageable.
+The other cleaner and keepalive scripts are experiments and are not installed
+by `fix.sh`.
 
 ## Rollback
 
@@ -159,7 +110,19 @@ The Intel AX211's MSFT HCI extensions cause continuous firmware-level BLE scanni
 sudo ./rollback.sh
 ```
 
-This restores stock BlueZ from apt, reverts config, and removes all systemd services.
+Rollback reinstalls the distribution's `bluez` package, restores the saved
+configuration when present, removes every project service (including the
+passkey-ready and legacy MSFT service), and disables the privacy setting.
+
+## Scope of the diagnosis
+
+The original project attributed failures to a stale BlueZ discovery filter,
+Intel/MSFT advertisement monitoring, and an accumulation of temporary BlueZ
+objects. The discovery-filter patch is directly testable against BlueZ 5.77.
+The adapter-specific claims vary by kernel and firmware and should be treated as
+a working hypothesis, not a guarantee. The legacy raw-HCI “disable MSFT” script
+was removed because a one-shot vendor command did not establish that firmware
+monitoring was disabled and could report success without changing the state.
 
 ## License
 

@@ -21,27 +21,27 @@ log "Stopping any ongoing discovery on /org/bluez/${HCI_DEV} (ignore errors)..."
 busctl --system call org.bluez "/org/bluez/${HCI_DEV}" org.bluez.Adapter1 StopDiscovery >/dev/null 2>&1 || true
 
 log "Power-cycling adapter + enabling privacy (RPA)..."
-btmgmt power off >/dev/null 2>&1 || true
+timeout 5 btmgmt power off >/dev/null 2>&1 || true
 sleep 1
-btmgmt privacy on >/dev/null 2>&1 || true
+timeout 5 btmgmt privacy on >/dev/null 2>&1 || true
 sleep 1
-btmgmt power on >/dev/null 2>&1 || true
+timeout 5 btmgmt power on >/dev/null 2>&1 || true
 sleep 2
 
 # Cache cleanup: keeps pairings, removes discovered device cache noise.
 ADAPTER_MAC="$(
   hciconfig "${HCI_DEV}" 2>/dev/null | awk -F'BD Address: ' 'NF>1{print $2}' | awk '{print $1}' | head -n1
 )"
-if [[ -n "${ADAPTER_MAC}" ]] && [[ -d "/var/lib/bluetooth/${ADAPTER_MAC}/cache" ]]; then
+if [[ "${ADAPTER_MAC}" =~ ^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$ ]] && \
+   [[ -d "/var/lib/bluetooth/${ADAPTER_MAC}/cache" ]]; then
   log "Clearing discovered device cache: /var/lib/bluetooth/${ADAPTER_MAC}/cache/*"
-  rm -rf "/var/lib/bluetooth/${ADAPTER_MAC}/cache/"* 2>/dev/null || true
+  find "/var/lib/bluetooth/${ADAPTER_MAC}/cache" -mindepth 1 -maxdepth 1 -delete 2>/dev/null || true
 else
   warn "Could not locate adapter cache directory for ${HCI_DEV} (MAC=${ADAPTER_MAC:-unknown})."
 fi
 
 log "Restarting bluetooth service to flush any leaked D-Bus state..."
-systemctl restart bluetooth
+timeout 30 systemctl restart bluetooth
 sleep 2
 
 log "Done. Retry the passkey QR flow."
-

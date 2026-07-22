@@ -7,14 +7,15 @@ set -euo pipefail
 
 HCI_DEV="${1:-hci0}"
 TS="$(date +%Y%m%d-%H%M%S)"
-OUT_DIR="/tmp/cable-trace-${TS}"
+OUT_DIR=""
 
 if [[ "${EUID:-0}" -ne 0 ]]; then
   echo "Run as root: sudo $0 ${HCI_DEV}" >&2
   exit 1
 fi
 
-mkdir -p "${OUT_DIR}"
+OUT_DIR="$(mktemp -d "/tmp/cable-trace-${TS}.XXXXXX")"
+chmod 0700 "${OUT_DIR}"
 echo "[trace] writing logs to ${OUT_DIR}"
 
 BTMON_PID=""
@@ -75,4 +76,3 @@ Files:
 EOF
 
 wait
-

@@ -4,6 +4,12 @@
 # Uses a single bluetoothctl session for speed
 # =============================================================================
 
+if [ "${ALLOW_DESTRUCTIVE_BLE_CLEANUP:-0}" != "1" ]; then
+    echo "Refusing experimental cleanup: it removes every unpaired BLE device." >&2
+    echo "Set ALLOW_DESTRUCTIVE_BLE_CLEANUP=1 only in a controlled test." >&2
+    exit 2
+fi
+
 echo "[Turbo Cleaner] Running bulk device purge every 1 second"
 
 while true; do

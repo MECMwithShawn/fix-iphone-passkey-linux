@@ -5,9 +5,21 @@ Requires=bluetooth.service
 
 [Service]
 Type=simple
+Environment=BLE_CLEANER_HIGH_WATER_MARK=100
+Environment=BLE_CLEANER_TARGET_COUNT=60
+Environment=BLE_CLEANER_INTERVAL_SECONDS=10
 ExecStart=/usr/local/bin/ble-device-cleaner.sh
-Restart=always
+Restart=on-failure
 RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX
 
 [Install]
 WantedBy=multi-user.target
